@@ -2,7 +2,6 @@
 
 use std::{ffi::CStr, mem};
 use windows::core::GUID;
-use windows::Win32::Security::SID;
 use windows::Win32::System::Diagnostics::Etw::{
     EVENT_EXTENDED_ITEM_RELATED_ACTIVITYID, EVENT_EXTENDED_ITEM_TS_ID,
 };
@@ -14,6 +13,7 @@ use windows::Win32::System::Diagnostics::Etw::{
     EVENT_HEADER_EXT_TYPE_STACK_TRACE64, EVENT_HEADER_EXT_TYPE_TS_ID,
 };
 
+use crate::native::sddl::convert_sid_to_string;
 // These types are returned by our public API. Let's use their re-exported versions
 use crate::native::{
     EVENT_EXTENDED_ITEM_INSTANCE, EVENT_EXTENDED_ITEM_STACK_TRACE32,
@@ -82,8 +82,8 @@ pub enum ExtendedDataItem {
     Unsupported,
     /// Related activity identifier
     RelatedActivityId(GUID),
-    /// Security identifier (SID) of the user that logged the event
-    Sid(SID),
+    /// Security identifier (SID) of the user that logged the event, in its string form (`S-1-5-...`)
+    Sid(String),
     /// Terminal session identifier
     TsId(u32),
     InstanceInfo(EVENT_EXTENDED_ITEM_INSTANCE),
@@ -129,8 +129,16 @@ impl EventHeaderExtendedDataItem {
             }
 
             EVENT_HEADER_EXT_TYPE_SID => {
-                let data_ptr = data_ptr as *const SID;
-                ExtendedDataItem::Sid(unsafe { *data_ptr })
+                // A SID has a variable number of sub-authorities: copying the `SID` struct would only
+                // keep the first one, so read the whole item.
+                // Safety: ETW gives `DataSize` readable bytes at `DataPtr`, for the lifetime of the record.
+                let sid = unsafe {
+                    std::slice::from_raw_parts(data_ptr as *const u8, self.0.DataSize as usize)
+                };
+                match convert_sid_to_string(sid) {
+                    Ok(sid) => ExtendedDataItem::Sid(sid),
+                    Err(_) => ExtendedDataItem::Unsupported,
+                }
             }
 
             EVENT_HEADER_EXT_TYPE_TS_ID => {
@@ -251,5 +259,44 @@ impl EventHeaderExtendedDataItem {
         Some(String::from(
             CStr::from_ptr(data_ptr as *const _).to_string_lossy(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn sid_item(sid: &[u8]) -> EventHeaderExtendedDataItem {
+        EventHeaderExtendedDataItem(EVENT_HEADER_EXTENDED_DATA_ITEM {
+            ExtType: EVENT_HEADER_EXT_TYPE_SID as u16,
+            DataSize: sid.len() as u16,
+            DataPtr: sid.as_ptr() as u64,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn test_sid_keeps_every_sub_authority() {
+        // A domain user, with five sub-authorities
+        let user = [
+            1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 0xE8, 0x03, 0, 0, 0xD0, 0x07, 0, 0, 0xB8, 0x0B, 0,
+            0, 0xE9, 0x03, 0, 0,
+        ];
+
+        match sid_item(&user).to_extended_data_item() {
+            ExtendedDataItem::Sid(sid) => assert_eq!(sid, "S-1-5-21-1000-2000-3000-1001"),
+            other => panic!("not a SID: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_invalid_sid_is_unsupported() {
+        // Declares two sub-authorities but holds only one
+        let truncated = [1, 2, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+
+        assert!(matches!(
+            sid_item(&truncated).to_extended_data_item(),
+            ExtendedDataItem::Unsupported
+        ));
     }
 }
